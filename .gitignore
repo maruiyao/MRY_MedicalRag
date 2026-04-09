@@ -14,3 +14,28 @@ bingli/
 
 # macOS
 .DS_Store
+
+# 忽略数据和模型目录
+data/
+model/
+tmp_data/
+ner_result/
+finetune_demo/
+img/
+
+# 忽略缓存和环境
+__pycache__/
+.idea/
+.vscode/
+.env
+
+# 忽略敏感信息
+user_credentials.json
+
+# 屏蔽数据库文件
+*.db
+
+# 屏蔽所有临时数据和上传文件
+memory/tmp_data/
+tmp_data/
+bingli/

@@ -1,15 +1,29 @@
 """文档加载和分片服务"""
 import os
 from typing import Dict, List
+from datetime import datetime
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader, UnstructuredExcelLoader
-
+MAX_TEXT_LENGTH=500_000
 
 class DocumentLoader:
     """文档加载和分片服务"""
 
-    def __init__(self, chunk_size: int = 500, chunk_overlap: int = 50):
-        # 保留原有参数以兼容外部调用；默认启用三层滑动窗口分块。
+    def __init__(
+        self,
+        chunk_size: int = 500,
+        chunk_overlap: int = 5,
+        is_Episodic: bool = False,
+    ):
+        """
+        通过初始化参数指定分片策略（只有两种记忆类型）。
+
+        :param is_Episodic:
+            - False（默认）: 三级读取（语义记忆/说明书类）
+            - True: 两级读取（Episodic Memory/病例类）
+        """
+        self._is_episodic = is_Episodic
+
         level_1_size = max(1200, chunk_size * 2)
         level_1_overlap = max(240, chunk_overlap * 2)
         level_2_size = max(600, chunk_size)
@@ -117,7 +131,7 @@ class DocumentLoader:
 
         return root_chunks
 
-    def load_document(self, file_path: str, filename: str) -> list[dict]:
+    def load_Semantic_document(self, file_path: str, filename: str) -> list[dict]:
         """
         加载单个文档并分片
         :param file_path: 文件路径
@@ -148,9 +162,12 @@ class DocumentLoader:
                     "file_path": file_path,
                     "file_type": doc_type,
                     "page_number": doc.metadata.get("page", 0),
+                    "loaded_at": datetime.now().strftime("%Y%m%d:%H:%M:%S"),
                 }
+                page_text = (doc.page_content or "").strip()
+                
                 page_chunks = self._split_page_to_three_levels(
-                    text=(doc.page_content or "").strip(),
+                    text=page_text,
                     base_doc=base_doc,
                     page_global_chunk_idx=page_global_chunk_idx,
                 )
@@ -160,31 +177,90 @@ class DocumentLoader:
         except Exception as e:
             raise Exception(f"处理文档失败: {str(e)}")
 
-    def load_documents_from_folder(self, folder_path: str) -> list[dict]:
+    def load_Episodic_document(self, file_path: str, filename: str) -> list[dict]:
         """
-        从文件夹加载所有文档并分片
-        :param folder_path: 文件夹路径
-        :return: 所有分片后的文档列表
+        加载单个文档并分片
+        :param file_path: 文件路径
+        :param filename: 文件名
+        :return: 分片后的文档列表
         """
-        all_documents = []
+        file_lower = filename.lower()
 
-        for filename in os.listdir(folder_path):
-            file_lower = filename.lower()
-            if not (file_lower.endswith(".pdf") or file_lower.endswith((".docx", ".doc")) or file_lower.endswith((".xlsx", ".xls"))):
-                continue
+        if file_lower.endswith(".pdf"):
+            doc_type = "PDF"
+            loader = PyPDFLoader(file_path,mode="single")
+        elif file_lower.endswith((".docx", ".doc")):
+            doc_type = "Word"
+            loader = Docx2txtLoader(file_path)
+        elif file_lower.endswith((".xlsx", ".xls")):
+            doc_type = "Excel"
+            loader = UnstructuredExcelLoader(file_path,mode="single")
+        else:
+            raise ValueError(f"不支持的文件类型: {filename}")
 
-            file_path = os.path.join(folder_path, filename)
-            try:
-                documents = self.load_document(file_path, filename)
-                all_documents.extend(documents)
-            except Exception:
-                continue
+        try:
+            raw_docs = loader.load()
 
-        return all_documents
+            # Episodic_Memory: 期望 single 模式，整份文档合并成一个 Document。
+            # 为了健壮性：即使 loader 返回多个，也合并成一个。
+            full_text = "\n".join([(d.page_content or "").strip() for d in raw_docs]).strip()
+            # --- 异常拦截：检查文本是否过大 ---
+            if len(full_text) > MAX_TEXT_LENGTH:
+                raise ValueError(f"文档内容过大 ({len(full_text)} 字符)，超过限制 {MAX_TEXT_LENGTH}")
+            if not full_text:
+                return []
+
+            base_doc = {
+                "filename": filename,
+                "file_path": file_path,
+                "file_type": doc_type,
+                "page_number": 0,
+                "loaded_at": datetime.now().strftime("%Y%m%d:%H:%M:%S"),
+            }
+
+            documents: List[Dict] = []
+            chunk_idx = 0
+
+            # level1：整份文件本身
+            level_1_id = self._build_chunk_id(filename, 0, 1, 0)
+            documents.append({
+                **base_doc,
+                "text": full_text,
+                "chunk_id": level_1_id,
+                "parent_chunk_id": "",
+                "root_chunk_id": level_1_id,
+                "chunk_level": 1,
+                "chunk_idx": chunk_idx,
+            })
+            chunk_idx += 1
+
+            # level2：用更小粒度的 splitter（这里按你的要求用 level_3）切分
+            level_2_docs = self._splitter_level_3.create_documents([full_text], [base_doc])
+            level_2_counter = 0
+            for level_2_doc in level_2_docs:
+                level_2_text = (level_2_doc.page_content or "").strip()
+                if not level_2_text:
+                    continue
+                level_2_id = self._build_chunk_id(filename, 0, 2, level_2_counter)
+                level_2_counter += 1
+                documents.append({
+                    **base_doc,
+                    "text": level_2_text,
+                    "chunk_id": level_2_id,
+                    "parent_chunk_id": level_1_id,
+                    "root_chunk_id": level_1_id,
+                    "chunk_level": 2,
+                    "chunk_idx": chunk_idx,
+                })
+                chunk_idx += 1
+
+            return documents
+        except Exception as e:
+            raise Exception(f"处理文档失败: {str(e)}")
 
 if __name__ == "__main__":
     loader = DocumentLoader()
     #documents = loader.load_documents_from_folder("/Users/maruiyao/Desktop/study/agent/RAGQnASystem/bingli")
     #print(documents)
-    document = loader.load_document("/Users/maruiyao/Desktop/study/agent/MRY_MedicalRag/bingli/dxd体检报告.pdf","dxd体检报告.pdf")
+    document = loader.load_Semantic_document("/Users/maruiyao/Desktop/study/agent/MRY_MedicalRag/bingli/dxd体检报告.pdf","dxd体检报告.pdf")
     print(document)
