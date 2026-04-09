@@ -1,0 +1,16 @@
+neo4j-community-5.18.1/
+model/chinese-roberta-wwm-ext/
+model/best_roberta_rnn_model_ent_aug.pt
+__pycache__/
+.env
+
+# IDE
+.idea/
+.vscode/
+
+# Local / generated data
+tmp_data/user_credentials.json
+bingli/
+
+# macOS
+.DS_Store
