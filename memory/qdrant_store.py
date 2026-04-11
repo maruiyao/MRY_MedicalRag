@@ -2,29 +2,56 @@
 Qdrant向量数据库存储实现
 使用专业的Qdrant向量数据库替代ChromaDB
 """
+from __future__ import annotations
+
+import json
 import os
+import sys
 from dotenv import load_dotenv
 load_dotenv()
 import logging
 #import os
 import uuid
 import threading
-from typing import Dict, List, Optional, Any, Union
-import numpy as np
+from typing import Dict, List, Optional, Any, Union, TextIO
 from datetime import datetime
+
+try:
+    from memory.embedding import embedding_service as _embedding_service
+except ImportError:
+    from embedding import embedding_service as _embedding_service
 
 try:
     from qdrant_client import QdrantClient
     from qdrant_client.http import models
     from qdrant_client.http.models import (
-        Distance, VectorParams, PointStruct, 
-        Filter, FieldCondition, MatchValue, SearchRequest
+        Distance,
+        VectorParams,
+        PointStruct,
+        Filter,
+        FieldCondition,
+        MatchValue,
+        SearchRequest,
     )
     QDRANT_AVAILABLE = True
 except ImportError:
     QDRANT_AVAILABLE = False
     QdrantClient = None
     models = None
+
+# Hybrid 检索/写入依赖（qdrant-client 通常 >= 1.7）
+try:
+    from qdrant_client.http.models import (
+        NearestQuery,
+        SparseVector,
+        SparseVectorParams,
+    )
+    QDRANT_HYBRID_MODELS = True
+except ImportError:
+    NearestQuery = None  # type: ignore
+    SparseVector = None  # type: ignore
+    SparseVectorParams = None  # type: ignore
+    QDRANT_HYBRID_MODELS = False
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +66,7 @@ class QdrantConnectionManager:
         url: Optional[str] = None,
         api_key: Optional[str] = None,
         collection_name: str = "hello_agents_vectors",
-        vector_size: int = 384,
+        vector_size: int = 512,
         distance: str = "cosine",
         timeout: int = 30,
         **kwargs
@@ -77,7 +104,7 @@ class QdrantVectorStore:
         url: Optional[str] = None,
         api_key: Optional[str] = None,
         collection_name: str = "hello_agents_vectors",
-        vector_size: int = 384,
+        vector_size: int = 512,
         distance: str = "cosine",
         timeout: int = 30,
         **kwargs
@@ -125,6 +152,10 @@ class QdrantVectorStore:
             "euclidean": Distance.EUCLID,
         }
         self.distance = distance_map.get(distance.lower(), Distance.COSINE)
+
+        # Hybrid：命名稠密向量 + 命名稀疏向量（与 create_collection / upsert 一致）
+        self.dense_vector_name = (os.getenv("QDRANT_DENSE_VECTOR_NAME") or "dense").strip()
+        self.sparse_vector_name = (os.getenv("QDRANT_SPARSE_VECTOR_NAME") or "sparse").strip()
         
         # 初始化客户端
         self.client = None
@@ -173,42 +204,74 @@ class QdrantVectorStore:
                 logger.info("💡 请检查URL和API密钥是否正确")
             raise
     
+    def _validate_hybrid_schema(self) -> None:
+        """已存在集合须为 hybrid：命名稠密 + 命名稀疏，否则与 add_vectors 不兼容。"""
+        if not QDRANT_HYBRID_MODELS:
+            raise RuntimeError(
+                "当前 qdrant-client 缺少 SparseVector 等模型，请升级: pip install -U qdrant-client"
+            )
+        info = self.client.get_collection(self.collection_name)
+        params = info.config.params
+        sparse_map = getattr(params, "sparse_vectors", None)
+        if not sparse_map or self.sparse_vector_name not in sparse_map:
+            raise ValueError(
+                f"集合「{self.collection_name}」不是 hybrid（需要 sparse_vectors 中包含名称 {self.sparse_vector_name!r}）。"
+                f"请改用新的 QDRANT_COLLECTION，或删除该集合后由本类自动重建。"
+            )
+        vecs = getattr(params, "vectors", None)
+        if isinstance(vecs, dict):
+            if self.dense_vector_name not in vecs:
+                raise ValueError(
+                    f"集合「{self.collection_name}」vectors 中缺少稠密向量名 {self.dense_vector_name!r}。"
+                )
+
     def _ensure_collection(self):
-        """确保集合存在，不存在则创建"""
+        """确保集合存在；新建时为 Qdrant 原生 hybrid（稠密 + 稀疏向量）。"""
         try:
-            # 检查集合是否存在
             collections = self.client.get_collections().collections
             collection_names = [c.name for c in collections]
-            
-            if self.collection_name not in collection_names:
-                # 创建新集合
+
+            hnsw_cfg = None
+            try:
+                hnsw_cfg = models.HnswConfigDiff(m=self.hnsw_m, ef_construct=self.hnsw_ef_construct)
+            except Exception:
                 hnsw_cfg = None
-                try:
-                    hnsw_cfg = models.HnswConfigDiff(m=self.hnsw_m, ef_construct=self.hnsw_ef_construct)
-                except Exception:
-                    hnsw_cfg = None
+
+            if self.collection_name not in collection_names:
+                if not QDRANT_HYBRID_MODELS or SparseVectorParams is None:
+                    raise ImportError(
+                        "需要 qdrant-client 支持 SparseVectorParams（建议 >=1.7）。请执行: pip install -U qdrant-client"
+                    )
                 self.client.create_collection(
                     collection_name=self.collection_name,
-                    vectors_config=VectorParams(
-                        size=self.vector_size,
-                        distance=self.distance
-                    ),
-                    hnsw_config=hnsw_cfg
+                    vectors_config={
+                        self.dense_vector_name: VectorParams(
+                            size=self.vector_size,
+                            distance=self.distance,
+                        )
+                    },
+                    sparse_vectors_config={
+                        self.sparse_vector_name: SparseVectorParams(),
+                    },
+                    hnsw_config=hnsw_cfg,
                 )
-                logger.info(f"✅ 创建Qdrant集合: {self.collection_name}")
+                logger.info(
+                    f"✅ 创建 hybrid 集合: {self.collection_name} "
+                    f"(dense={self.dense_vector_name!r}, sparse={self.sparse_vector_name!r})"
+                )
             else:
-                logger.info(f"✅ 使用现有Qdrant集合: {self.collection_name}")
-                # 尝试更新 HNSW 配置
+                logger.info(f"✅ 使用现有集合: {self.collection_name}")
+                self._validate_hybrid_schema()
                 try:
                     self.client.update_collection(
                         collection_name=self.collection_name,
-                        hnsw_config=models.HnswConfigDiff(m=self.hnsw_m, ef_construct=self.hnsw_ef_construct)
+                        hnsw_config=models.HnswConfigDiff(m=self.hnsw_m, ef_construct=self.hnsw_ef_construct),
                     )
                 except Exception as ie:
                     logger.debug(f"跳过更新HNSW配置: {ie}")
-            # 确保必要的payload索引
+
             self._ensure_payload_indexes()
-                
+
         except Exception as e:
             logger.error(f"❌ 集合初始化失败: {e}")
             raise
@@ -246,64 +309,124 @@ class QdrantVectorStore:
         except Exception as e:
             logger.debug(f"创建payload索引时出错: {e}")
     
+    @staticmethod
+    def _sparse_dict_to_qdrant_sparse(sparse: Dict[int, float]):
+        """BM25 稀疏 dict[int,float] -> Qdrant ``SparseVector``。"""
+        if not SparseVector:
+            raise RuntimeError("SparseVector 不可用，请升级 qdrant-client")
+        if not sparse:
+            return SparseVector(indices=[], values=[])
+        items = sorted(sparse.items(), key=lambda kv: kv[0])
+        return SparseVector(
+            indices=[int(k) for k, _ in items],
+            values=[float(v) for _, v in items],
+        )
+
     def add_vectors(
-        self, 
-        vectors: List[List[float]], 
-        metadata: List[Dict[str, Any]], 
-        ids: Optional[List[str]] = None
+        self,
+        metadata: List[Dict[str, Any]],
+        ids: Optional[List[str]] = None,
     ) -> bool:
         """
-        添加向量到Qdrant
-        
+        根据每条记录的文本自行计算稠密向量（Embedding API）与 BM25 稀疏向量（embedding 模块），再写入 Qdrant。
+
+        - **稠密向量**：写入命名向量 ``dense_vector_name``（默认 ``dense``）。
+        - **稀疏向量**：写入 Qdrant 原生稀疏向量 ``sparse_vector_name``（默认 ``sparse``），与 ``create_collection`` 中
+          ``sparse_vectors_config`` 一致。
+        - 若设置环境变量 ``QDRANT_MIRROR_SPARSE_TO_PAYLOAD=1``，会同时在 payload 中镜像
+          ``sparse_indices`` / ``sparse_values``（一般不需要）。
+
         Args:
-            vectors: 向量列表
-            metadata: 元数据列表
-            ids: 可选的ID列表
-        
+            metadata: 每条必须包含 ``text``（用于向量化）；其余字段（chunk_id、filename 等）进入 payload。
+            ids: 可选，与 metadata 等长；否则用 chunk_id 或自动生成占位。
+
         Returns:
             bool: 是否成功
         """
         try:
-            if not vectors:
-                logger.warning("⚠️ 向量列表为空")
+            if not QDRANT_HYBRID_MODELS or SparseVector is None:
+                logger.error("当前环境不支持 Qdrant hybrid（缺少 SparseVector 等），请升级 qdrant-client")
                 return False
 
-            if len(metadata) != len(vectors):
-                logger.error(f"[Qdrant] metadata 数量不匹配: n_vectors={len(vectors)} n_meta={len(metadata)}")
+            if not metadata:
+                logger.warning("⚠️ metadata 为空")
                 return False
-                
-            # 生成ID（如果未提供）
-            if ids is None:
-                ids = [f"vec_{i}_{int(datetime.now().timestamp() * 1000000)}" 
-                       for i in range(len(vectors))]
+
+            texts: List[str] = []
+            for i, meta in enumerate(metadata):
+                t = (meta.get("text") or "").strip()
+                if not t:
+                    logger.error(f"[Qdrant] metadata[{i}] 缺少非空 text 字段，无法生成向量")
+                    return False
+                texts.append(t)
+
+            # 1) BM25 语料增量（与 embedding 模块一致）
+            _embedding_service.increment_add_documents(texts)
+
+            # 2) 稠密 + 稀疏
+            dense_vectors = _embedding_service.get_embeddings(texts)
             
-            # 构建点数据
-            logger.info(f"[Qdrant] add_vectors start: n_vectors={len(vectors)} n_meta={len(metadata)} collection={self.collection_name}")
+            sparse_vectors = _embedding_service.get_sparse_embeddings(texts)
+
+            if len(dense_vectors) != len(metadata) or len(sparse_vectors) != len(metadata):
+                logger.error(
+                    f"[Qdrant] 向量条数不一致: meta={len(metadata)} dense={len(dense_vectors)} sparse={len(sparse_vectors)}"
+                )
+                return False
+
+            if ids is None:
+                ids = [
+                    f"vec_{i}_{int(datetime.now().timestamp() * 1000000)}"
+                    for i in range(len(metadata))
+                ]
+            elif len(ids) != len(metadata):
+                logger.error(f"[Qdrant] ids 与 metadata 数量不一致")
+                return False
+
+            logger.info(
+                f"[Qdrant] add_vectors start: n={len(metadata)} collection={self.collection_name} (dense+sparse from EmbeddingService)"
+            )
             points = []
-            for i, (vector, meta, point_id) in enumerate(zip(vectors, metadata, ids)):
-                # 确保向量是正确的维度
+            for i, (vector, sparse_dict, meta, point_id) in enumerate(
+                zip(dense_vectors, sparse_vectors, metadata, ids)
+            ):
                 try:
                     vlen = len(vector)
                 except Exception:
-                    logger.error(f"[Qdrant] 非法向量类型: index={i} type={type(vector)} value={vector}")
+                    logger.error(f"[Qdrant] 非法稠密向量: index={i} type={type(vector)}")
                     continue
                 if vlen != self.vector_size:
-                    logger.warning(f"⚠️ 向量维度不匹配: 期望{self.vector_size}, 实际{len(vector)}")
+                    logger.warning(
+                        f"⚠️ 稠密向量维度不匹配: 期望{self.vector_size}, 实际{vlen}（请检查 QDRANT_VECTOR_SIZE 与 LLM_EMBEDDING 模型维度）"
+                    )
                     continue
                     
                 # 添加时间戳到元数据
                 meta_with_timestamp = meta.copy()
                 meta_with_timestamp["timestamp"] = int(datetime.now().timestamp())
                 meta_with_timestamp["added_at"] = int(datetime.now().timestamp())
-                if "external" in meta_with_timestamp and not isinstance(meta_with_timestamp.get("external"), bool):
-                    # normalize to bool
-                    val = meta_with_timestamp.get("external")
-                    meta_with_timestamp["external"] = True if str(val).lower() in ("1", "true", "yes") else False
 
-                # 你想要的“业务格式”里每条向量的 id=chunk_id，并且 payload 里保留 chunk 元信息。
-                # 但 Qdrant 的 point id 通常要求是 int 或 UUID，所以这里采用：
-                # - payload["chunk_id"] 存业务 chunk_id（你需要的 id）
-                # - Qdrant point id 用由 chunk_id 派生的稳定 UUID（可重复、可回溯、不会随机变化）
+                sparse_q = self._sparse_dict_to_qdrant_sparse(
+                    sparse_dict if isinstance(sparse_dict, dict) else {}
+                )
+                if os.getenv("QDRANT_MIRROR_SPARSE_TO_PAYLOAD", "0").strip() in (
+                    "1",
+                    "true",
+                    "True",
+                ):
+                    idx_list = list(sparse_q.indices) if sparse_q.indices is not None else []
+                    val_list = list(sparse_q.values) if sparse_q.values is not None else []
+                    meta_with_timestamp["sparse_indices"] = idx_list
+                    meta_with_timestamp["sparse_values"] = val_list
+
+                if "external" in meta_with_timestamp and not isinstance(
+                    meta_with_timestamp.get("external"), bool
+                ):
+                    val = meta_with_timestamp.get("external")
+                    meta_with_timestamp["external"] = (
+                        True if str(val).lower() in ("1", "true", "yes") else False
+                    )
+
                 business_id = (meta_with_timestamp.get("chunk_id") or "").strip()
                 if not business_id:
                     business_id = (str(point_id).strip() if point_id is not None else "")
@@ -319,124 +442,229 @@ class QdrantVectorStore:
 
                 point = PointStruct(
                     id=safe_id,
-                    vector=vector,
-                    payload=meta_with_timestamp
+                    vector={
+                        self.dense_vector_name: vector,
+                        self.sparse_vector_name: sparse_q,
+                    },
+                    payload=meta_with_timestamp,
                 )
                 points.append(point)
-            
+
             if not points:
                 logger.warning("⚠️ 没有有效的向量点")
                 return False
-            
-            # 批量插入
+
             logger.info(f"[Qdrant] upsert begin: points={len(points)}")
-            operation_info = self.client.upsert(
+            self.client.upsert(
                 collection_name=self.collection_name,
                 points=points,
-                wait=True
+                wait=True,
             )
             logger.info("[Qdrant] upsert done")
-            
-            logger.info(f"✅ 成功添加 {len(points)} 个向量到Qdrant")
+            logger.info(
+                f"✅ 成功添加 {len(points)} 个点到 Qdrant（hybrid：{self.dense_vector_name!r} + {self.sparse_vector_name!r}）"
+            )
             return True
-            
+
         except Exception as e:
             logger.error(f"❌ 添加向量失败: {e}")
             return False
     
+    @staticmethod
+    def _minmax_normalize(scores: Dict[Any, float]) -> Dict[Any, float]:
+        """将分数字典 min-max 归一化到 [0, 1]；空或全等时返回均匀 1.0 / 空。"""
+        if not scores:
+            return {}
+        vals = list(scores.values())
+        lo, hi = min(vals), max(vals)
+        if hi - lo < 1e-12:
+            return {k: 1.0 for k in scores}
+        return {k: (float(v) - lo) / (hi - lo) for k, v in scores.items()}
+
+    def _build_payload_filter(
+        self, where: Optional[Dict[str, Any]]
+    ) -> Optional[Filter]:
+        if not where:
+            return None
+        conditions = []
+        for key, value in where.items():
+            if isinstance(value, (str, int, float, bool)):
+                conditions.append(
+                    FieldCondition(key=key, match=MatchValue(value=value))
+                )
+        if not conditions:
+            return None
+        return Filter(must=conditions)
+
     def search_similar(
-        self, 
-        query_vector: List[float], 
-        limit: int = 10, 
+        self,
+        query_vector: List[float],
+        limit: int = 10,
         score_threshold: Optional[float] = None,
-        where: Optional[Dict[str, Any]] = None
+        where: Optional[Dict[str, Any]] = None,
+        query_text: Optional[str] = None,
+        score_alpha: float = 0.5,
     ) -> List[Dict[str, Any]]:
         """
-        搜索相似向量
-        
+        相似检索：稠密向量必选；若提供 ``query_text`` 则并行稀疏检索并按 ``score_alpha`` 融合。
+
+        融合方式：对稠密、稀疏两路分数分别做 min-max 归一化后线性组合
+        ``final = alpha * dense_norm + (1 - alpha) * sparse_norm``。
+        ``alpha`` 越大越偏语义；越小越偏 BM25 关键词。仅稠密时忽略 ``query_text`` / ``score_alpha``。
+
         Args:
-            query_vector: 查询向量
-            limit: 返回结果数量限制
-            score_threshold: 相似度阈值
-            where: 过滤条件
-        
+            query_vector: 查询稠密向量
+            limit: 返回条数
+            score_threshold: 作用于**融合后**的 ``score``（若仅稠密则作用于稠密分）
+            where: payload 过滤（must 且条件）
+            query_text: 非空时启用稀疏分支（与入库相同的 jieba + BM25 稀疏查询向量）
+            score_alpha: 稠密权重，默认 0.5，范围会钳制到 [0, 1]
+
         Returns:
-            List[Dict]: 搜索结果
+            ``[{"id", "score", "score_dense", "score_sparse", "metadata"}, ...]``（融合时含子分数；仅稠密时后两者与 score 一致或稀疏为 0）
         """
         try:
             if len(query_vector) != self.vector_size:
-                logger.error(f"❌ 查询向量维度错误: 期望{self.vector_size}, 实际{len(query_vector)}")
+                logger.error(
+                    f"❌ 查询向量维度错误: 期望{self.vector_size}, 实际{len(query_vector)}"
+                )
                 return []
-            
-            # 构建过滤器
-            query_filter = None
-            if where:
-                conditions = []
-                for key, value in where.items():
-                    if isinstance(value, (str, int, float, bool)):
-                        conditions.append(
-                            FieldCondition(
-                                key=key,
-                                match=MatchValue(value=value)
-                            )
-                        )
-                
-                if conditions:
-                    query_filter = Filter(must=conditions)
-            
-            # 执行搜索
-            # 搜索参数
+
+            query_filter = self._build_payload_filter(where)
+
             search_params = None
             try:
-                search_params = models.SearchParams(hnsw_ef=self.search_ef, exact=self.search_exact)
+                search_params = models.SearchParams(
+                    hnsw_ef=self.search_ef, exact=self.search_exact
+                )
             except Exception:
                 search_params = None
 
-            # 兼容新旧 qdrant-client API
-            # 1.16.0+ 使用 query_points(), <1.16.0 使用 search()
-            try:
-                # 尝试新API (qdrant-client >= 1.16.0)
+            alpha = max(0.0, min(1.0, float(score_alpha)))
+            qtext = (query_text or "").strip()
+
+            use_hybrid = bool(
+                qtext and QDRANT_HYBRID_MODELS and NearestQuery and SparseVector
+            )
+
+            if use_hybrid:
+                sparse_dict = _embedding_service.get_sparse_embedding(qtext)
+                if not sparse_dict:
+                    use_hybrid = False
+
+            if not use_hybrid:
+                # —— 仅稠密：NearestQuery.nearest 为 float 列表，向量名走 using= —— #
+                if not NearestQuery:
+                    logger.error("❌ 当前环境不支持 NearestQuery，无法检索")
+                    return []
+                q_dense = [float(x) for x in query_vector]
                 response = self.client.query_points(
                     collection_name=self.collection_name,
-                    query=query_vector,
+                    query=NearestQuery(nearest=q_dense),
+                    using=self.dense_vector_name,
                     query_filter=query_filter,
                     limit=limit,
                     score_threshold=score_threshold,
                     with_payload=True,
                     with_vectors=False,
-                    search_params=search_params
+                    search_params=search_params,
                 )
                 search_result = response.points
-            except AttributeError:
-                # 回退到旧API (qdrant-client < 1.16.0)
-                search_result = self.client.search(
-                    collection_name=self.collection_name,
-                    query_vector=query_vector,
-                    query_filter=query_filter,
-                    limit=limit,
-                    score_threshold=score_threshold,
-                    with_payload=True,
-                    with_vectors=False,
-                    search_params=search_params
+
+                results: List[Dict[str, Any]] = []
+                for hit in search_result:
+                    results.append(
+                        {
+                            "id": hit.id,
+                            "score": hit.score,
+                            "score_dense": hit.score,
+                            "score_sparse": 0.0,
+                            "metadata": hit.payload or {},
+                        }
+                    )
+                logger.debug(f"🔍 Qdrant 稠密检索返回 {len(results)} 条")
+                return results
+
+            # —— 稠密 + 稀疏：nearest 为向量本体，名称用 using= —— #
+            prefetch_limit = min(max(limit * 4, 32), 256)
+            q_dense = [float(x) for x in query_vector]
+            sparse_q = self._sparse_dict_to_qdrant_sparse(sparse_dict)
+
+            dense_raw: Dict[Any, float] = {}
+            sparse_raw: Dict[Any, float] = {}
+            payload_by_id: Dict[Any, Any] = {}
+
+            dr = self.client.query_points(
+                collection_name=self.collection_name,
+                query=NearestQuery(nearest=q_dense),
+                using=self.dense_vector_name,
+                query_filter=query_filter,
+                limit=prefetch_limit,
+                with_payload=True,
+                with_vectors=False,
+                search_params=search_params,
+            )
+            for hit in dr.points:
+                dense_raw[hit.id] = float(hit.score)
+                payload_by_id[hit.id] = hit.payload or {}
+
+            sr = self.client.query_points(
+                collection_name=self.collection_name,
+                query=NearestQuery(nearest=sparse_q),
+                using=self.sparse_vector_name,
+                query_filter=query_filter,
+                limit=prefetch_limit,
+                with_payload=True,
+                with_vectors=False,
+                search_params=search_params,
+            )
+            for hit in sr.points:
+                sparse_raw[hit.id] = float(hit.score)
+                if hit.id not in payload_by_id:
+                    payload_by_id[hit.id] = hit.payload or {}
+
+            nd = self._minmax_normalize(dense_raw)
+            ns = self._minmax_normalize(sparse_raw)
+            all_ids = set(nd.keys()) | set(ns.keys())
+
+            fused: List[tuple[float, Any, float, float]] = []
+            for pid in all_ids:
+                dn = nd.get(pid, 0.0)
+                sn = ns.get(pid, 0.0)
+                comb = alpha * dn + (1.0 - alpha) * sn
+                d_orig = dense_raw.get(pid)
+                s_orig = sparse_raw.get(pid)
+                fused.append(
+                    (
+                        comb,
+                        pid,
+                        float(d_orig) if d_orig is not None else 0.0,
+                        float(s_orig) if s_orig is not None else 0.0,
+                    )
                 )
 
-            # 转换结果格式
-            results = []
-            for hit in search_result:
-                result = {
-                    "id": hit.id,
-                    "score": hit.score,
-                    "metadata": hit.payload or {}
-                }
-                results.append(result)
+            fused.sort(key=lambda x: x[0], reverse=True)
+            out: List[Dict[str, Any]] = []
+            for comb, pid, dscore, sscore in fused[:limit]:
+                if score_threshold is not None and comb < score_threshold:
+                    continue
+                out.append(
+                    {
+                        "id": pid,
+                        "score": comb,
+                        "score_dense": dscore,
+                        "score_sparse": sscore,
+                        "metadata": payload_by_id.get(pid, {}),
+                    }
+                )
 
-            logger.debug(f"🔍 Qdrant搜索返回 {len(results)} 个结果")
-            return results
-            
+            logger.debug(f"🔍 Qdrant hybrid 检索 fusion 返回 {len(out)} 条 (alpha={alpha})")
+            return out
+
         except Exception as e:
             logger.error(f"❌ 向量搜索失败: {e}")
             return []
-    
+
     def delete_vectors(self, ids: List[str]) -> bool:
         """
         删除向量
@@ -520,19 +748,22 @@ class QdrantVectorStore:
         """
         try:
             collection_info = self.client.get_collection(self.collection_name)
-            
-            info = {
+
+            info: Dict[str, Any] = {
                 "name": self.collection_name,
-                "vectors_count": collection_info.vectors_count,
-                "indexed_vectors_count": collection_info.indexed_vectors_count,
-                "points_count": collection_info.points_count,
-                "segments_count": collection_info.segments_count,
+                "points_count": getattr(collection_info, "points_count", None),
+                "segments_count": getattr(collection_info, "segments_count", None),
+                "dense_vector_name": self.dense_vector_name,
+                "sparse_vector_name": self.sparse_vector_name,
                 "config": {
                     "vector_size": self.vector_size,
                     "distance": self.distance.value,
-                }
+                },
             }
-            
+            for k in ("vectors_count", "indexed_vectors_count"):
+                if hasattr(collection_info, k):
+                    info[k] = getattr(collection_info, k)
+
             return info
             
         except Exception as e:
@@ -548,7 +779,87 @@ class QdrantVectorStore:
             return {"store_type": "qdrant", "name": self.collection_name}
         info["store_type"] = "qdrant"
         return info
-    
+
+    @staticmethod
+    def _vectors_to_jsonable(vectors: Any) -> Any:
+        """将 Qdrant 返回的 vector（命名稠密+稀疏或单列表）转为可 JSON 序列化的结构。"""
+        if vectors is None:
+            return None
+        ind = getattr(vectors, "indices", None)
+        vals = getattr(vectors, "values", None)
+        if ind is not None and vals is not None:
+            return {
+                "indices": list(ind),
+                "values": [float(x) for x in vals],
+            }
+        if isinstance(vectors, dict):
+            return {
+                str(k): QdrantVectorStore._vectors_to_jsonable(v)
+                for k, v in vectors.items()
+            }
+        if isinstance(vectors, (list, tuple)):
+            return [float(x) for x in vectors]
+        return repr(vectors)
+
+    def print_all_points(
+        self,
+        page_size: int = 128,
+        file: Optional[TextIO] = None,
+        indent: int = 2,
+    ) -> int:
+        """
+        使用 scroll 遍历当前集合，打印每个点的 id、完整 payload 与向量值
+        （hybrid：各命名向量下的稠密浮点列表与稀疏 indices/values）。
+
+        Args:
+            page_size: 每页 scroll 条数
+            file: 输出流，默认 stdout
+            indent: JSON 缩进
+
+        Returns:
+            打印的点数量
+        """
+        out = file if file is not None else sys.stdout
+        total = 0
+        offset = None
+        while True:
+            batch = self.client.scroll(
+                collection_name=self.collection_name,
+                limit=page_size,
+                offset=offset,
+                with_payload=True,
+                with_vectors=True,
+            )
+            if isinstance(batch, tuple):
+                records, offset = batch[0], batch[1]
+            elif hasattr(batch, "points"):
+                records = batch.points or []
+                offset = getattr(batch, "next_page_offset", None)
+            else:
+                records = []
+                offset = None
+
+            for rec in records:
+                total += 1
+                pid = getattr(rec, "id", None)
+                payload = getattr(rec, "payload", None) or {}
+                raw_vec = getattr(rec, "vector", None)
+                doc = {
+                    "index": total,
+                    "id": pid,
+                    "payload": payload,
+                    "vectors": QdrantVectorStore._vectors_to_jsonable(raw_vec),
+                }
+                line = json.dumps(doc, ensure_ascii=False, indent=indent, default=str)
+                print(line, file=out)
+                print("-" * 72, file=out)
+
+            if not records or offset is None:
+                break
+
+        print(f"[print_all_points] collection={self.collection_name!r} total={total}", file=out)
+        return total
+
     def health_check(self) -> bool:
         """
         健康检查
@@ -574,70 +885,29 @@ class QdrantVectorStore:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-
     if not QDRANT_AVAILABLE:
-        raise SystemExit("qdrant-client 未安装，先运行: pip install -U qdrant-client")
-
-    qdrant_url = (os.getenv("QDRANT_URL") or "").strip()
-    qdrant_api_key = (os.getenv("QDRANT_API_KEY") or "").strip()
-    base_collection = (os.getenv("QDRANT_COLLECTION") or "hello_agents_vectors").strip()
-    try:
-        vector_size = int(os.getenv("QDRANT_VECTOR_SIZE") or "384")
-    except Exception:
-        vector_size = 384
-    distance = (os.getenv("QDRANT_DISTANCE") or "cosine").strip()
-    try:
-        timeout = int(os.getenv("QDRANT_TIMEOUT") or "30")
-    except Exception:
-        timeout = 30
-
-    if not qdrant_url:
-        raise SystemExit("未读取到 QDRANT_URL（请确认已加载 .env 或导出环境变量）")
-    if not qdrant_api_key:
-        raise SystemExit("未读取到 QDRANT_API_KEY（请确认已加载 .env 或导出环境变量）")
-
-    # 用临时测试集合，避免影响正式集合
-    test_collection = f"{base_collection}__test__{uuid.uuid4().hex[:8]}"
+        raise SystemExit("pip install -U qdrant-client")
 
     store = QdrantVectorStore(
-        url=qdrant_url,
-        api_key=qdrant_api_key,
-        collection_name=test_collection,
-        vector_size=vector_size,
-        distance=distance,
-        timeout=timeout,
+        url=(os.getenv("QDRANT_URL") or "").strip(),
+        api_key=(os.getenv("QDRANT_API_KEY") or "").strip(),
+        collection_name=(os.getenv("QDRANT_COLLECTION") or "hello_agents_vectors").strip(),
+        vector_size=int(os.getenv("QDRANT_VECTOR_SIZE") or "512"),
+        distance=(os.getenv("QDRANT_DISTANCE") or "cosine").strip(),
+        timeout=int(os.getenv("QDRANT_TIMEOUT") or "30"),
     )
 
     # 优先用真实的 DocumentLoader 产出 chunk dict；如果当前环境缺少依赖，则用虚拟 chunk 做演示写入。
     document: List[Dict[str, Any]]
-    try:
-        from document_loader import DocumentLoader  # 同目录导入
 
-        loader = DocumentLoader()
-        document = loader.load_Semantic_document(
-            "/Users/maruiyao/Desktop/study/agent/MRY_MedicalRag/bingli/dxd体检报告.pdf",
-            "dxd体检报告.pdf",
-        )
-    except Exception as ie:
-        logger.warning(f"[TEST] DocumentLoader 不可用，改用虚拟 chunk 测试写入: {ie}")
-        document = [
-            {
-                "filename": "dxd体检报告.pdf",
-                "file_type": "PDF",
-                "file_path": "/Users/maruiyao/Desktop/study/agent/MRY_MedicalRag/bingli/dxd体检报告.pdf",
-                "page_number": 1,
-                "loaded_at": datetime.now().strftime("%Y%m%d:%H:%M:%S"),
-                "chunk_id": "dxd体检报告.pdf::p1::l3::2",
-                "parent_chunk_id": "dxd体检报告.pdf::p1::l2::0",
-                "root_chunk_id": "dxd体检报告.pdf::p1::l1::0",
-                "chunk_level": 3,
-                "chunk_idx": 7,
-                "text": "虚拟chunk内容，用于测试写入/检索",
-            }
-        ]
+    from document_loader import DocumentLoader  # 同目录导入
 
-    # 1) 为每个 chunk 虚拟生成向量（可复现：由 chunk_id 派生种子）
-    vectors: List[List[float]] = []
+    loader = DocumentLoader()
+    document = loader.load_Semantic_document(
+        "/Users/maruiyao/Desktop/study/agent/MRY_MedicalRag/bingli/maruiyao.pdf",
+        "dxd体检报告.pdf",
+    )
+    
     metadatas: List[Dict[str, Any]] = []
     ids: List[str] = []
     for chunk in document:
@@ -645,33 +915,29 @@ if __name__ == "__main__":
         print(chunk_id)
         if not chunk_id:
             continue
-
-        # 稳定种子：uuid5 -> 取低 32bit，保证跨进程一致
-        seed = 123
-        rng = np.random.default_rng(seed)
-        vec = rng.random(vector_size, dtype=np.float32)
-        # 归一化一下，模拟 embedding 行为
-        norm = float(np.linalg.norm(vec)) or 1.0
-        vec = (vec / norm).astype(np.float32)
-
-        vectors.append(vec.tolist())
-        # payload：直接使用 chunk dict（里面已包含 filename/file_type/.../loaded_at 等字段）
         metadatas.append(chunk)
-        # 传 ids 主要是兜底；add_vectors 会优先用 payload["chunk_id"] 做业务 id
         ids.append(chunk_id)
 
-    print(f"[TEST] loaded chunks = {len(document)}; prepared vectors = {len(vectors)}; dim = {vector_size}")
+    #print(f"[TEST] loaded chunks = {len(document)}; to upsert = {len(metadatas)}; dim = {vector_size}")
 
-    # 2) 写入测试集合
+    # 2) 写入测试集合（内部用 EmbeddingService 生成稠密 + BM25 稀疏）
     store.clear_collection()
-    ok = store.add_vectors(vectors=vectors, metadata=metadatas, ids=ids)
+    ok = store.add_vectors(metadata=metadatas, ids=ids)
     print("[TEST] add_vectors ok =", ok)
+    
+    #store.print_all_points()
 
-    # 3) 取第一条做相似检索验证
-    if vectors:
-        hits = store.search_similar(query_vector=vectors[0], limit=5)
-        print("[TEST] search_similar hits n =", len(hits))
-        if hits:
-            print("[TEST] top1 =", hits[0])
-            print("[TEST] top1 =", hits[1])
-            print("[TEST] top1 =", hits[2])
+
+    # 3) 用第一条文本的稠密向量做相似检索验证
+    print(document)
+    batch = store.client.scroll(
+        collection_name=store.collection_name, limit=1, with_payload=True, with_vectors=True
+    )
+    recs = batch[0] if isinstance(batch, tuple) else batch.points
+    if not recs:
+        raise SystemExit("集合为空，无法取第一条向量")
+    raw_v = recs[0].vector
+    q = raw_v[store.dense_vector_name] if isinstance(raw_v, dict) else raw_v
+    text = (recs[0].payload or {}).get("text") or ""
+    hits = store.search_similar(q, limit=5, query_text=text.strip() or None)
+    print("hits:", hits)

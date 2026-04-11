@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import os
 import sqlite3
 from typing import Dict, List, Optional
+from document_loader import DocumentLoader
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -79,15 +80,6 @@ class ParentChunkStore:
                 updated_at TEXT
             )
         """)
-        # 兼容旧库：如果表已存在但缺列，则补充
-        try:
-            cur.execute("PRAGMA table_info(parent_chunks)")
-            cols = {row["name"] for row in cur.fetchall()}
-            if "loaded_at" not in cols:
-                cur.execute("ALTER TABLE parent_chunks ADD COLUMN loaded_at TEXT")
-        except Exception:
-            # 如果是全新库 or 已经有列，就忽略
-            pass
         cur.execute("CREATE INDEX IF NOT EXISTS idx_parent_chunks_filename ON parent_chunks(filename)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_parent_chunks_root ON parent_chunks(root_chunk_id)")
         self._conn.commit()
@@ -203,38 +195,19 @@ class ParentChunkStore:
 
 
 if __name__ == "__main__":
-    # 最小自测：upsert -> get -> delete（不依赖 DocumentLoader）
-    store = ParentChunkStore("./tmp_data/parent_chunk_store_test.db")
-    docs = [
-        {
-            "text": "L1 parent chunk text",
-            "filename": "demo.pdf",
-            "file_type": "PDF",
-            "file_path": "/tmp/demo.pdf",
-            "page_number": 0,
-            "loaded_at": "20260409:19:20:00",
-            "chunk_id": "demo.pdf::p0::l1::0",
-            "parent_chunk_id": "",
-            "root_chunk_id": "demo.pdf::p0::l1::0",
-            "chunk_level": 1,
-            "chunk_idx": 0,
-        },
-        {
-            "text": "L2 child chunk text",
-            "filename": "demo.pdf",
-            "file_type": "PDF",
-            "file_path": "/tmp/demo.pdf",
-            "page_number": 0,
-            "loaded_at": "20260409:19:20:00",
-            "chunk_id": "demo.pdf::p0::l2::0",
-            "parent_chunk_id": "demo.pdf::p0::l1::0",
-            "root_chunk_id": "demo.pdf::p0::l1::0",
-            "chunk_level": 2,
-            "chunk_idx": 1,
-        },
-    ]
-    print("[TEST] upserted =", store.upsert_documents(docs))
-    got = store.get_documents_by_ids([docs[1]["chunk_id"], docs[0]["chunk_id"], "missing"])
+    # 最小自测：upsert -> get -> delete
+    store = ParentChunkStore("./tmp_data/111_test.db")
+    loader = DocumentLoader()
+   
+    documents = loader.load_Semantic_document("/Users/maruiyao/Desktop/study/agent/MRY_MedicalRag/bingli/dxd体检报告.pdf","dxd体检报告.pdf")
+    print(documents)
+    filtered_docs = [doc for doc in documents if doc.get("chunk_level") in [1,2]]
+    print("-"*30)
+    print(filtered_docs)
+    print("-"*30)
+    print("[TEST] upserted =", store.upsert_documents(filtered_docs))
+
+    got = store.get_documents_by_ids(["dxd体检报告.pdf::p1::l1::0", "missing"])
     print("[TEST] get_documents_by_ids =", got)
     print("[TEST] deleted by filename =", store.delete_by_filename("demo.pdf"))
     store.close()
