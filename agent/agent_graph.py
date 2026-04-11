@@ -28,6 +28,9 @@ def _last(existing: str, new: str) -> str:
 
 class OverallState(TypedDict):
     is_episodic: bool
+    episodic_query: dict
+    semantic_query: dict
+    nextneo4j_query: dict
     is_semantic: bool
     is_nextneo4j: bool
     episodic_context: dict
